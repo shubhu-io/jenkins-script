@@ -6,7 +6,18 @@ security/
 *.tfstate
 *.tfstate.*
 *.tfplan
-*.tfplan.#
+*.tfplan.*
+# Secrets & keys (never commit)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.tfvars
+!*.tfvars.example
+*credentials*
+secrets/
 
 # Logs
 *.log
