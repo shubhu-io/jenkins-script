@@ -1,0 +1,36 @@
+<?xml version='1.1' encoding='UTF-8'?>
+<hudson>
+  <version>2.426.3</version>
+  <privateSecurity>true</privateSecurity>
+  <disableRememberMe>false</disableRememberMe>
+  <quietPeriod>5</quietPeriod>
+  <scmCheckoutRetryCount>0</scmCheckoutRetryCount>
+  <views>
+    <hudson.model.AllView>
+      <name>All</name>
+      <filterExecutors>false</filterExecutors>
+      <filterQueue>false</filterQueue>
+      <properties class="hudson.model.View$PropertyList"/>
+    </hudson.model.AllView>
+  </views>
+  <primaryView>All</primaryView>
+  <slaveAgentPort>50000</slaveAgentPort>
+  <enabledAgentProtocols>
+    <string>JNLP4-connect</string>
+    <string>JNLP3-connect</string>
+    <string>JNLP2-connect</string>
+    <string>JNLP-connect</string>
+  </enabledAgentProtocols>
+  <hudson.security.HudsonPrivateSecurityRealm>
+    <disableSignup>true</disableSignup>
+    <enableCaptcha>false</enableCaptcha>
+  </hudson.security.HudsonPrivateSecurityRealm>
+  <hudson.security.AuthorizationStrategy>
+    <hudson.security.FullControlOnceLoggedInAuthorizationStrategy>
+      <disableAnonymousReadAccess>true</disableAnonymousReadAccess>
+    </hudson.security.FullControlOnceLoggedInAuthorizationStrategy>
+  </hudson.security.AuthorizationStrategy>
+  <unclassified>
+    <globalLibraries/>
+  </unclassified>
+</hudson>

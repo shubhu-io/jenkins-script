@@ -1,0 +1,5 @@
+---
+- name: restart jenkins-agent
+  ansible.builtin.service:
+    name: jenkins-agent
+    state: restarted

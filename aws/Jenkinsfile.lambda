@@ -1,0 +1,201 @@
+pipeline {
+    agent any
+
+    environment {
+        AWS_REGION = "${AWS_REGION ?: 'us-east-1'}"
+        LAMBDA_FUNCTION = "${LAMBDA_FUNCTION}"
+        LAMBDA_HANDLER = "${LAMBDA_HANDLER ?: 'index.handler'}"
+        LAMBDA_RUNTIME = "${LAMBDA_RUNTIME ?: 'nodejs20.x'}"
+        LAMBDA_MEMORY = "${LAMBDA_MEMORY ?: '256'}"
+        LAMBDA_TIMEOUT = "${LAMBDA_TIMEOUT ?: '30'}"
+    }
+
+    options {
+        timeout(time: 15, unit: 'MINUTES')
+        timestamps()
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Install Dependencies') {
+            steps {
+                sh """
+                    npm ci --production
+                """
+            }
+        }
+
+        stage('Test') {
+            steps {
+                sh 'npm test'
+            }
+            post {
+                always {
+                    junit 'test-results/**/*.xml'
+                }
+            }
+        }
+
+        stage('Package Lambda') {
+            steps {
+                sh """
+                    # Create deployment package
+                    rm -rf node_modules/.cache
+                    zip -r lambda-deployment.zip . -x "*.test.*" "*.spec.*" ".git/*" "node_modules/.cache/*"
+
+                    echo "Package created: $(du -h lambda-deployment.zip | cut -f1)"
+                """
+            }
+        }
+
+        stage('Get Lambda Config') {
+            when {
+                branch 'main'
+            }
+            steps {
+                withCredentials([aws(credentialsId: 'aws-credentials', variable: 'AWS')]) {
+                    script {
+                        // Get current Lambda configuration for rollback info
+                        env.LAMBDA_VERSION = sh(
+                            script: """
+                                aws lambda get-function \
+                                    --function-name ${LAMBDA_FUNCTION} \
+                                    --region ${AWS_REGION} \
+                                    --query 'Configuration.Version' \
+                                    --output text
+                            """,
+                            returnStdout: true
+                        ).trim()
+                        echo "Current Lambda version: ${env.LAMBDA_VERSION}"
+                    }
+                }
+            }
+        }
+
+        stage('Deploy Lambda') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'develop'
+                }
+            }
+            steps {
+                withCredentials([aws(credentialsId: 'aws-credentials', variable: 'AWS')]) {
+                    sh """
+                        echo "Deploying Lambda function: ${LAMBDA_FUNCTION}"
+
+                        aws lambda update-function-code \
+                            --function-name ${LAMBDA_FUNCTION} \
+                            --zip-file fileb://lambda-deployment.zip \
+                            --region ${AWS_REGION} \
+                            --no-cli-pager
+
+                        echo "Waiting for Lambda deployment..."
+                        aws lambda wait function-updated \
+                            --function-name ${LAMBDA_FUNCTION} \
+                            --region ${AWS_REGION}
+
+                        echo "Lambda deployed successfully!"
+                    """
+                }
+            }
+        }
+
+        stage('Update Configuration') {
+            when {
+                branch 'main'
+            }
+            steps {
+                withCredentials([aws(credentialsId: 'aws-credentials', variable: 'AWS')]) {
+                    sh """
+                        aws lambda update-function-configuration \
+                            --function-name ${LAMBDA_FUNCTION} \
+                            --handler ${LAMBDA_HANDLER} \
+                            --runtime ${LAMBDA_RUNTIME} \
+                            --memory-size ${LAMBDA_MEMORY} \
+                            --timeout ${LAMBDA_TIMEOUT} \
+                            --region ${AWS_REGION} \
+                            --no-cli-pager
+                    """
+                }
+            }
+        }
+
+        stage('Verify Deployment') {
+            when {
+                branch 'main'
+            }
+            steps {
+                withCredentials([aws(credentialsId: 'aws-credentials', variable: 'AWS')]) {
+                    sh """
+                        echo "=== Lambda Function Info ==="
+                        aws lambda get-function \
+                            --function-name ${LAMBDA_FUNCTION} \
+                            --region ${AWS_REGION} \
+                            --query 'Configuration.{FunctionName:FunctionName,Runtime:Runtime,Handler:Handler,MemorySize:MemorySize,Timeout:Timeout,LastModified:LastModified,Version:Version}' \
+                            --output table
+                    """
+                }
+            }
+        }
+
+        stage('Test Lambda') {
+            when {
+                branch 'main'
+            }
+            input {
+                message 'Test the Lambda function?'
+                ok 'Yes, test it'
+            }
+            steps {
+                withCredentials([aws(credentialsId: 'aws-credentials', variable: 'AWS')]) {
+                    sh """
+                        echo "Invoking Lambda function..."
+                        aws lambda invoke \
+                            --function-name ${LAMBDA_FUNCTION} \
+                            --payload '{}' \
+                            --region ${AWS_REGION} \
+                            /tmp/lambda-response.json
+
+                        echo "Response:"
+                        cat /tmp/lambda-response.json | python3 -m json.tool 2>/dev/null || cat /tmp/lambda-response.json
+                    """
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "Lambda deployment successful: ${LAMBDA_FUNCTION}"
+        }
+        failure {
+            echo "Lambda deployment failed"
+            script {
+                if (env.BRANCH_NAME == 'main' && env.LAMBDA_VERSION) {
+                    withCredentials([aws(credentialsId: 'aws-credentials', variable: 'AWS')]) {
+                        echo "Attempting rollback to version ${env.LAMBDA_VERSION}..."
+                        sh """
+                            aws lambda update-function-code \
+                                --function-name ${LAMBDA_FUNCTION} \
+                                --revision-id \$(aws lambda get-function \
+                                    --function-name ${LAMBDA_FUNCTION} \
+                                    --region ${AWS_REGION} \
+                                    --query 'Configuration.RevisionId' \
+                                    --output text) \
+                                --region ${AWS_REGION}
+                        """
+                    }
+                }
+            }
+        }
+        always {
+            cleanWs()
+        }
+    }
+}

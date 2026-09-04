@@ -1,0 +1,168 @@
+pipeline {
+    agent any
+
+    environment {
+        AWS_REGION = "${AWS_REGION ?: 'us-east-1'}"
+        ECS_CLUSTER = "${ECS_CLUSTER}"
+        ECS_SERVICE = "${ECS_SERVICE}"
+        ECR_REPO_URI = "${ECR_REPO_URI}"
+        DOCKER_TAG = "${env.GIT_COMMIT_SHORT ?: 'latest'}"
+    }
+
+    options {
+        timeout(time: 20, unit: 'MINUTES')
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                script {
+                    env.GIT_COMMIT_SHORT = sh(
+                        script: 'git rev-parse --short HEAD',
+                        returnStdout: true
+                    ).trim()
+                }
+            }
+        }
+
+        stage('Build & Push Image') {
+            steps {
+                withCredentials([aws(credentialsId: 'aws-credentials', variable: 'AWS')]) {
+                    sh """
+                        # Login to ECR
+                        aws ecr get-login-password --region ${AWS_REGION} | \
+                            docker login --username AWS --password-stdin ${ECR_REPO_URI}
+
+                        # Build
+                        docker build -t ${ECR_REPO_URI}:${DOCKER_TAG} .
+                        docker tag ${ECR_REPO_URI}:${DOCKER_TAG} ${ECR_REPO_URI}:latest
+
+                        # Push
+                        docker push ${ECR_REPO_URI}:${DOCKER_TAG}
+                        docker push ${ECR_REPO_URI}:latest
+                    """
+                }
+            }
+        }
+
+        stage('Deploy to ECS Fargate') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'develop'
+                }
+            }
+            steps {
+                withCredentials([aws(credentialsId: 'aws-credentials', variable: 'AWS')]) {
+                    script {
+                        // Get current task definition
+                        def taskDef = sh(
+                            script: "aws ecs describe-services --cluster ${ECS_CLUSTER} --services ${ECS_SERVICE} --region ${AWS_REGION} --query 'services[0].taskDefinition' --output text",
+                            returnStdout: true
+                        ).trim()
+
+                        // Get current task definition JSON
+                        def taskDefJson = sh(
+                            script: "aws ecs describe-task-definition --task-definition ${taskDef} --region ${AWS_REGION} --query 'taskDefinition.{containerDefinitions:containerDefinitions,family:family,executionRoleArn:executionRoleArn,taskRoleArn:taskRoleArn,networkMode:networkMode,volumes:volumes,placementConstraints:placementConstraints}' --output json",
+                            returnStdout: true
+                        )
+
+                        // Update image in task definition
+                        def newTaskDef = sh(
+                            script: """
+                                echo '${taskDefJson}' | jq \
+                                    --arg image "${ECR_REPO_URI}:${DOCKER_TAG}" \
+                                    '.containerDefinitions[0].image = \$image' | \
+                                aws ecs register-task-definition \
+                                    --family \$(echo '${taskDefJson}' | jq -r '.family') \
+                                    --container-definitions - \
+                                    --execution-role-arn \$(echo '${taskDefJson}' | jq -r '.executionRoleArn') \
+                                    --region ${AWS_REGION} \
+                                    --query 'taskDefinition.taskArn' --output text
+                            """,
+                            returnStdout: true
+                        ).trim()
+
+                        echo "New task definition: ${newTaskDef}"
+
+                        // Update service
+                        sh """
+                            aws ecs update-service \
+                                --cluster ${ECS_CLUSTER} \
+                                --service ${ECS_SERVICE} \
+                                --task-definition ${newTaskDef} \
+                                --force-new-deployment \
+                                --region ${AWS_REGION}
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Wait for Deployment') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'develop'
+                }
+            }
+            steps {
+                withCredentials([aws(credentialsId: 'aws-credentials', variable: 'AWS')]) {
+                    script {
+                        echo "Waiting for ECS service to stabilize..."
+                        sh """
+                            aws ecs wait services-stable \
+                                --cluster ${ECS_CLUSTER} \
+                                --services ${ECS_SERVICE} \
+                                --region ${AWS_REGION}
+                        """
+                        echo "Deployment complete!"
+                    }
+                }
+            }
+        }
+
+        stage('Verify Deployment') {
+            when {
+                branch 'main'
+            }
+            steps {
+                withCredentials([aws(credentialsId: 'aws-credentials', variable: 'AWS')]) {
+                    sh """
+                        echo "=== ECS Service Status ==="
+                        aws ecs describe-services \
+                            --cluster ${ECS_CLUSTER} \
+                            --services ${ECS_SERVICE} \
+                            --region ${AWS_REGION} \
+                            --query 'services[0].{status:status,desiredCount:desiredCount,runningCount:runningCount,deployments:deployments[*].{status:status,desired:desiredCount,running:runningCount,taskDefinition:taskDefinition}}' \
+                            --output table
+                    """
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "ECS deployment successful: ${ECS_SERVICE} updated with ${DOCKER_TAG}"
+        }
+        failure {
+            echo "ECS deployment failed"
+            script {
+                if (env.BRANCH_NAME == 'main') {
+                    // Auto-rollback on main
+                    withCredentials([aws(credentialsId: 'aws-credentials', variable: 'AWS')]) {
+                        echo "Attempting rollback..."
+                        // Previous task definition would be needed for rollback
+                    }
+                }
+            }
+        }
+        always {
+            cleanWs()
+        }
+    }
+}

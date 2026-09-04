@@ -1,0 +1,16 @@
+apiVersion: v2
+name: myapp
+description: A production-ready Helm chart for Kubernetes deployment
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+maintainers:
+  - name: DevOps Team
+    email: devops@example.com
+keywords:
+  - myapp
+  - web
+  - api
+home: https://github.com/myorg/myapp
+sources:
+  - https://github.com/myorg/myapp

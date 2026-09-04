@@ -1,0 +1,129 @@
+pipeline {
+    agent any
+
+    environment {
+        AWS_REGION = "${AWS_REGION ?: 'us-east-1'}"
+        EKS_CLUSTER = "${EKS_CLUSTER}"
+        ECR_REPO_URI = "${ECR_REPO_URI}"
+        DOCKER_TAG = "${env.GIT_COMMIT_SHORT ?: 'latest'}"
+        K8S_NAMESPACE = "${K8S_NAMESPACE ?: 'default'}"
+    }
+
+    options {
+        timeout(time: 20, unit: 'MINUTES')
+        timestamps()
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                script {
+                    env.GIT_COMMIT_SHORT = sh(
+                        script: 'git rev-parse --short HEAD',
+                        returnStdout: true
+                    ).trim()
+                }
+            }
+        }
+
+        stage('Build & Push Image') {
+            steps {
+                withCredentials([aws(credentialsId: 'aws-credentials', variable: 'AWS')]) {
+                    sh """
+                        aws ecr get-login-password --region ${AWS_REGION} | \
+                            docker login --username AWS --password-stdin ${ECR_REPO_URI}
+
+                        docker build -t ${ECR_REPO_URI}:${DOCKER_TAG} .
+                        docker push ${ECR_REPO_URI}:${DOCKER_TAG}
+                    """
+                }
+            }
+        }
+
+        stage('Configure kubectl') {
+            steps {
+                withCredentials([aws(credentialsId: 'aws-credentials', variable: 'AWS')]) {
+                    sh """
+                        aws eks update-kubeconfig \
+                            --name ${EKS_CLUSTER} \
+                            --region ${AWS_REGION}
+                    """
+                }
+            }
+        }
+
+        stage('Deploy with kubectl') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'develop'
+                }
+            }
+            steps {
+                sh """
+                    kubectl set image deployment/myapp \
+                        myapp=${ECR_REPO_URI}:${DOCKER_TAG} \
+                        --namespace=${K8S_NAMESPACE}
+
+                    kubectl rollout status deployment/myapp \
+                        --namespace=${K8S_NAMESPACE} \
+                        --timeout=300s
+                """
+            }
+        }
+
+        stage('Deploy with Helm') {
+            when {
+                branch 'main'
+            }
+            steps {
+                sh """
+                    helm upgrade --install myapp ./helm/myapp \
+                        --namespace ${K8S_NAMESPACE} \
+                        --set image.repository=${ECR_REPO_URI} \
+                        --set image.tag=${DOCKER_TAG} \
+                        --set replicaCount=3 \
+                        --wait \
+                        --timeout 5m
+                """
+            }
+        }
+
+        stage('Verify') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'develop'
+                }
+            }
+            steps {
+                sh """
+                    echo "=== Pods ==="
+                    kubectl get pods -n ${K8S_NAMESPACE} -l app=myapp
+
+                    echo "=== Services ==="
+                    kubectl get svc -n ${K8S_NAMESPACE} -l app=myapp
+
+                    echo "=== Deployment Status ==="
+                    kubectl rollout status deployment/myapp -n ${K8S_NAMESPACE}
+                """
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "EKS deployment successful: ${EKS_CLUSTER}/${K8S_NAMESPACE}"
+        }
+        failure {
+            echo "EKS deployment failed — rolling back"
+            sh """
+                kubectl rollout undo deployment/myapp --namespace=${K8S_NAMESPACE}
+            """
+        }
+        always {
+            cleanWs()
+        }
+    }
+}

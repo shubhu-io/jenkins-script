@@ -1,0 +1,136 @@
+pipeline {
+    agent any
+
+    environment {
+        ANSIBLE_HOST_KEY_CHECKING = 'False'
+        ANSIBLE_FORCE_COLOR = 'true'
+        ANSIBLE_GATHERING = 'smart'
+    }
+
+    options {
+        timeout(time: 30, unit: 'MINUTES')
+        timestamps()
+    }
+
+    parameters {
+        choice(name: 'ACTION', choices: ['provision', 'deploy', 'both'], description: 'Action to perform')
+        choice(name: 'ENVIRONMENT', choices: ['staging', 'production'], description: 'Target environment')
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Setup Ansible') {
+            steps {
+                sh '''
+                    if ! command -v ansible &>/dev/null; then
+                        pip3 install ansible
+                    fi
+                    ansible --version
+                '''
+            }
+        }
+
+        stage('Lint') {
+            steps {
+                sh '''
+                    ansible-lint playbook.yml || echo "Lint completed with warnings"
+                    yamllint *.yml || echo "YAML lint completed with warnings"
+                '''
+            }
+        }
+
+        stage('Dry Run') {
+            steps {
+                withCredentials([sshUserPrivateKey(
+                    credentialsId: 'ansible-ssh-key',
+                    keyFileVariable: 'SSH_KEY',
+                    usernameVariable: 'SSH_USER'
+                )]) {
+                    sh """
+                        ANSIBLE_PRIVATE_KEY_FILE=\${SSH_KEY} \
+                        ansible-playbook -i inventory.ini playbook.yml \
+                            --check \
+                            --diff \
+                            -e "env=${params.ENVIRONMENT}"
+                    """
+                }
+            }
+        }
+
+        stage('Provision Agents') {
+            when {
+                expression { params.ACTION in ['provision', 'both'] }
+            }
+            steps {
+                withCredentials([sshUserPrivateKey(
+                    credentialsId: 'ansible-ssh-key',
+                    keyFileVariable: 'SSH_KEY',
+                    usernameVariable: 'SSH_USER'
+                )]) {
+                    sh """
+                        ANSIBLE_PRIVATE_KEY_FILE=\${SSH_KEY} \
+                        ansible-playbook -i inventory.ini \
+                            roles/jenkins-agent/tasks/main.yml \
+                            -e "env=${params.ENVIRONMENT}" \
+                            -e "jenkins_master=jenkins.${params.ENVIRONMENT}.example.com"
+                    """
+                }
+            }
+        }
+
+        stage('Deploy Application') {
+            when {
+                expression { params.ACTION in ['deploy', 'both'] }
+            }
+            steps {
+                withCredentials([sshUserPrivateKey(
+                    credentialsId: 'ansible-ssh-key',
+                    keyFileVariable: 'SSH_KEY',
+                    usernameVariable: 'SSH_USER'
+                )]) {
+                    sh """
+                        ANSIBLE_PRIVATE_KEY_FILE=\${SSH_KEY} \
+                        ansible-playbook -i inventory.ini playbook.yml \
+                            -e "env=${params.ENVIRONMENT}" \
+                            -e "app_version=${env.GIT_COMMIT_SHORT}"
+                    """
+                }
+            }
+        }
+
+        stage('Verify') {
+            when {
+                expression { params.ACTION in ['deploy', 'both'] }
+            }
+            steps {
+                withCredentials([sshUserPrivateKey(
+                    credentialsId: 'ansible-ssh-key',
+                    keyFileVariable: 'SSH_KEY',
+                    usernameVariable: 'SSH_USER'
+                )]) {
+                    sh """
+                        ANSIBLE_PRIVATE_KEY_FILE=\${SSH_KEY} \
+                        ansible -i inventory.ini web -m shell -a "systemctl status myapp"
+                    """
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "Ansible ${params.ACTION} complete for ${params.ENVIRONMENT}"
+        }
+        failure {
+            echo "Ansible ${params.ACTION} failed"
+        }
+        always {
+            cleanWs()
+        }
+    }
+}

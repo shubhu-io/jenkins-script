@@ -1,0 +1,194 @@
+pipeline {
+    agent any
+
+    environment {
+        AWS_REGION = "${AWS_REGION ?: 'us-east-1'}"
+        STACK_NAME = "${STACK_NAME}"
+        TEMPLATE_FILE = "${TEMPLATE_FILE ?: 'template.yaml'}"
+        CFN_ROLE = "${CFN_ROLE ?: ''}"
+    }
+
+    options {
+        timeout(time: 30, unit: 'MINUTES')
+        timestamps()
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Validate Template') {
+            steps {
+                withCredentials([aws(credentialsId: 'aws-credentials', variable: 'AWS')]) {
+                    sh """
+                        echo "Validating CloudFormation template..."
+                        aws cloudformation validate-template \
+                            --template-body file://${TEMPLATE_FILE} \
+                            --region ${AWS_REGION}
+                        echo "Template is valid!"
+                    """
+                }
+            }
+        }
+
+        stage('Lint Template') {
+            steps {
+                sh """
+                    # Install cfn-lint if not available
+                    pip3 install cfn-lint || true
+                    cfn-lint ${TEMPLATE_FILE} || echo "Linting completed with warnings"
+                """
+            }
+        }
+
+        stage('Check Stack Status') {
+            steps {
+                withCredentials([aws(credentialsId: 'aws-credentials', variable: 'AWS')]) {
+                    script {
+                        env.STACK_EXISTS = sh(
+                            script: "aws cloudformation describe-stacks --stack-name ${STACK_NAME} --region ${AWS_REGION} --query 'Stacks[0].StackStatus' --output text 2>/dev/null || echo 'DOES_NOT_EXIST'",
+                            returnStdout: true
+                        ).trim()
+                        echo "Stack status: ${env.STACK_EXISTS}"
+                    }
+                }
+            }
+        }
+
+        stage('Create Stack') {
+            when {
+                expression { env.STACK_EXISTS == 'DOES_NOT_EXIST' }
+            }
+            steps {
+                withCredentials([aws(credentialsId: 'aws-credentials', variable: 'AWS')]) {
+                    sh """
+                        echo "Creating new CloudFormation stack: ${STACK_NAME}"
+
+                        CREATE_CMD="aws cloudformation create-stack \
+                            --stack-name ${STACK_NAME} \
+                            --template-body file://${TEMPLATE_FILE} \
+                            --region ${AWS_REGION} \
+                            --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND \
+                            --on-failure DO_NOTHING"
+
+                        if [[ -n "${CFN_ROLE}" ]]; then
+                            CREATE_CMD="\${CREATE_CMD} --role-arn ${CFN_ROLE}"
+                        fi
+
+                        # Add parameters if parameters.json exists
+                        if [[ -f parameters.json ]]; then
+                            CREATE_CMD="\${CREATE_CMD} --parameters file://parameters.json"
+                        fi
+
+                        eval \$CREATE_CMD
+
+                        echo "Waiting for stack creation..."
+                        aws cloudformation wait stack-create-complete \
+                            --stack-name ${STACK_NAME} \
+                            --region ${AWS_REGION}
+
+                        echo "Stack created successfully!"
+                    """
+                }
+            }
+        }
+
+        stage('Update Stack') {
+            when {
+                expression { env.STACK_EXISTS != 'DOES_NOT_EXIST' && env.STACK_EXISTS != 'DELETE_COMPLETE' }
+            }
+            steps {
+                withCredentials([aws(credentialsId: 'aws-credentials', variable: 'AWS')]) {
+                    sh """
+                        echo "Updating CloudFormation stack: ${STACK_NAME}"
+
+                        UPDATE_CMD="aws cloudformation update-stack \
+                            --stack-name ${STACK_NAME} \
+                            --template-body file://${TEMPLATE_FILE} \
+                            --region ${AWS_REGION} \
+                            --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND"
+
+                        if [[ -n "${CFN_ROLE}" ]]; then
+                            UPDATE_CMD="\${UPDATE_CMD} --role-arn ${CFN_ROLE}"
+                        fi
+
+                        if [[ -f parameters.json ]]; then
+                            UPDATE_CMD="\${UPDATE_CMD} --parameters file://parameters.json"
+                        fi
+
+                        # update-stack fails if no changes, so handle that
+                        eval \$UPDATE_CMD || {
+                            if aws cloudformation describe-stack-events \
+                                --stack-name ${STACK_NAME} \
+                                --region ${AWS_REGION} \
+                                --query 'StackEvents[0].ResourceStatus' \
+                                --output text | grep -q "COMPLETE"; then
+                                echo "No changes to update"
+                                exit 0
+                            fi
+                            exit 1
+                        }
+
+                        echo "Waiting for stack update..."
+                        aws cloudformation wait stack-update-complete \
+                            --stack-name ${STACK_NAME} \
+                            --region ${AWS_REGION}
+
+                        echo "Stack updated successfully!"
+                    """
+                }
+            }
+        }
+
+        stage('Review Changes') {
+            when {
+                expression { env.STACK_EXISTS != 'DOES_NOT_EXIST' }
+            }
+            input {
+                message 'Review the change set and approve deployment'
+                ok 'Approve'
+                submitter 'admin,cloud-admins'
+            }
+            steps {
+                echo "Changes approved"
+            }
+        }
+
+        stage('Verify Stack') {
+            steps {
+                withCredentials([aws(credentialsId: 'aws-credentials', variable: 'AWS')]) {
+                    sh """
+                        echo "=== Stack Outputs ==="
+                        aws cloudformation describe-stacks \
+                            --stack-name ${STACK_NAME} \
+                            --region ${AWS_REGION} \
+                            --query 'Stacks[0].Outputs[*].{Key:OutputKey,Value:OutputValue}' \
+                            --output table
+
+                        echo "=== Stack Resources ==="
+                        aws cloudformation describe-stack-resources \
+                            --stack-name ${STACK_NAME} \
+                            --region ${AWS_REGION} \
+                            --query 'StackResources[*].{LogicalId:LogicalResourceId,Type:ResourceType,Status:ResourceStatus}' \
+                            --output table
+                    """
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "CloudFormation stack operation complete: ${STACK_NAME}"
+        }
+        failure {
+            echo "CloudFormation operation failed"
+        }
+        always {
+            cleanWs()
+        }
+    }
+}

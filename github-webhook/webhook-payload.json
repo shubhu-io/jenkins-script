@@ -1,0 +1,90 @@
+{
+  "ref": "refs/heads/main",
+  "ref_type": "branch",
+  "before": "abc1234567890abcdef1234567890abcdef123456",
+  "after": "def78901234567890abcdef1234567890abcdef12",
+  "repository": {
+    "id": 123456789,
+    "node_id": "MDEwOlJlcG9zaXRvcnkxMjM0NTY3ODk=",
+    "name": "my-app",
+    "full_name": "my-org/my-app",
+    "private": false,
+    "owner": {
+      "login": "my-org",
+      "id": 12345678,
+      "node_id": "MDQ6VXNlcjEyMzQ1Njc4",
+      "type": "Organization",
+      "site_admin": false
+    },
+    "html_url": "https://github.com/my-org/my-app",
+    "description": "My application repository",
+    "created_at": "2024-01-01T00:00:00Z",
+    "updated_at": "2024-06-15T12:00:00Z",
+    "pushed_at": "2024-06-15T12:30:00Z",
+    "git_url": "git://github.com/my-org/my-app.git",
+    "ssh_url": "git@github.com:my-org/my-app.git",
+    "clone_url": "https://github.com/my-org/my-app.git",
+    "size": 1024,
+    "default_branch": "main",
+    "open_issues_count": 5
+  },
+  "pusher": {
+    "name": "developer",
+    "email": "developer@example.com"
+  },
+  "sender": {
+    "login": "developer",
+    "id": 98765432,
+    "type": "User",
+    "site_admin": false
+  },
+  "commits": [
+    {
+      "id": "def78901234567890abcdef1234567890abcdef12",
+      "tree_id": "aaa1234567890abcdef1234567890abcdef12345",
+      "distinct": true,
+      "message": "feat: add new API endpoint",
+      "timestamp": "2024-06-15T12:25:00Z",
+      "url": "https://github.com/my-org/my-app/commit/def78901234567890abcdef1234567890abcdef12",
+      "author": {
+        "name": "Developer",
+        "email": "developer@example.com",
+        "username": "developer"
+      },
+      "committer": {
+        "name": "Developer",
+        "email": "developer@example.com",
+        "username": "developer"
+      },
+      "added": [
+        "src/api/new-endpoint.js"
+      ],
+      "modified": [
+        "src/routes.js",
+        "tests/api.test.js"
+      ],
+      "removed": []
+    }
+  ],
+  "head_commit": {
+    "id": "def78901234567890abcdef1234567890abcdef12",
+    "tree_id": "aaa1234567890abcdef1234567890abcdef12345",
+    "distinct": true,
+    "message": "feat: add new API endpoint",
+    "timestamp": "2024-06-15T12:25:00Z",
+    "url": "https://github.com/my-org/my-app/commit/def78901234567890abcdef1234567890abcdef12",
+    "author": {
+      "name": "Developer",
+      "email": "developer@example.com",
+      "username": "developer"
+    },
+    "committer": {
+      "name": "Developer",
+      "email": "developer@example.com",
+      "username": "developer"
+    },
+    "added": ["src/api/new-endpoint.js"],
+    "modified": ["src/routes.js", "tests/api.test.js"],
+    "removed": []
+  }
+}

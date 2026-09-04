@@ -1,0 +1,10 @@
+---
+# Default variables for jenkins-agent role
+
+jenkins_url: "http://jenkins.example.com:8080"
+jenkins_secret: ""
+jenkins_agent_name: "{{ inventory_hostname }}"
+jenkins_labels: "linux docker"
+jenkins_workspace: "/home/jenkins/agent/workspace"
+java_path: "/usr/bin/java"
+num_executors: 2

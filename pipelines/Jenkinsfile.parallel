@@ -1,0 +1,134 @@
+pipeline {
+    agent {
+        label 'linux'
+    }
+
+    options {
+        timeout(time: 45, unit: 'MINUTES')
+        timestamps()
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Build') {
+            steps {
+                sh 'mvn clean package -DskipTests'
+            }
+        }
+
+        stage('Parallel Tests') {
+            parallel {
+                stage('Unit Tests') {
+                    steps {
+                        sh 'mvn test -Punit-tests'
+                    }
+                    post {
+                        always {
+                            junit '**/target/surefire-reports/unit/*.xml'
+                        }
+                    }
+                }
+
+                stage('Integration Tests') {
+                    steps {
+                        sh 'mvn test -Pintegration-tests'
+                    }
+                    post {
+                        always {
+                            junit '**/target/surefire-reports/integration/*.xml'
+                        }
+                    }
+                }
+
+                stage('Contract Tests') {
+                    steps {
+                        sh 'mvn test -Pcontract-tests'
+                    }
+                    post {
+                        always {
+                            junit '**/target/surefire-reports/contract/*.xml'
+                        }
+                    }
+                }
+
+                stage('Security Scan') {
+                    steps {
+                        sh '''
+                            mvn dependency-check:check || true
+                            echo "Security scan completed"
+                        '''
+                    }
+                    post {
+                        always {
+                            dependencyCheckPublisher pattern: '**/dependency-check-report.xml'
+                        }
+                    }
+                }
+
+                stage('Performance Tests') {
+                    steps {
+                        sh '''
+                            mvn gatling:test || true
+                            echo "Performance tests completed"
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Generate Reports') {
+            steps {
+                sh '''
+                    echo "Generating test reports..."
+                    mvn jacoco:report
+                '''
+            }
+            post {
+                always {
+                    jacoco(
+                        execPattern: '**/target/jacoco.exec',
+                        classPattern: '**/target/classes',
+                        sourcePattern: '**/src/main/java',
+                        inclusionPattern: '**/*.class',
+                        changeBuildStatus: true,
+                        minimumLineCoverage: '80',
+                        maximumLineCoverage: '100'
+                    )
+                }
+            }
+        }
+
+        stage('Merge Reports') {
+            parallel {
+                stage('All Tests Passed') {
+                    when {
+                        allOf {
+                            expression { currentBuild.result == null || currentBuild.result == 'SUCCESS' }
+                        }
+                    }
+                    steps {
+                        echo 'All parallel test suites passed!'
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            archiveArtifacts artifacts: '**/target/*.jar', allowEmptyArchive: true
+            cleanWs()
+        }
+        success {
+            echo 'Parallel test pipeline completed successfully.'
+        }
+        failure {
+            echo 'One or more parallel test suites failed.'
+        }
+    }
+}

@@ -1,0 +1,161 @@
+pipeline {
+    agent none
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '30'))
+        timestamps()
+        disableConcurrentBuilds()
+    }
+
+    triggers {
+        githubPush()
+        pollSCM('H/5 * * * *')
+    }
+
+    stages {
+        stage('Build and Test') {
+            parallel {
+                stage('Main Branch') {
+                    when {
+                        branch 'main'
+                    }
+                    agent {
+                        label 'linux'
+                    }
+                    stages {
+                        stage('Checkout') {
+                            steps {
+                                checkout scm
+                            }
+                        }
+                        stage('Build') {
+                            steps {
+                                sh 'mvn clean package'
+                            }
+                        }
+                        stage('Integration Tests') {
+                            steps {
+                                sh 'mvn verify -Pintegration-tests'
+                            }
+                        }
+                        stage('Deploy Production') {
+                            input {
+                                message 'Deploy to production?'
+                                submitter 'admin'
+                            }
+                            steps {
+                                sh './deploy.sh production'
+                            }
+                        }
+                    }
+                }
+
+                stage('Develop Branch') {
+                    when {
+                        branch 'develop'
+                    }
+                    agent {
+                        label 'linux'
+                    }
+                    stages {
+                        stage('Checkout') {
+                            steps {
+                                checkout scm
+                            }
+                        }
+                        stage('Build') {
+                            steps {
+                                sh 'mvn clean package'
+                            }
+                        }
+                        stage('Deploy Staging') {
+                            steps {
+                                sh './deploy.sh staging'
+                            }
+                        }
+                    }
+                }
+
+                stage('Pull Request') {
+                    when {
+                        changeRequest()
+                    }
+                    agent {
+                        label 'linux'
+                    }
+                    stages {
+                        stage('Checkout') {
+                            steps {
+                                checkout scm
+                            }
+                        }
+                        stage('Build and Test') {
+                            steps {
+                                sh 'mvn clean verify'
+                            }
+                        }
+                        stage('SonarQube Analysis') {
+                            steps {
+                                withSonarQubeEnv('SonarQube') {
+                                    sh 'mvn sonar:sonar'
+                                }
+                            }
+                        }
+                    }
+                }
+
+                stage('Feature Branch') {
+                    when {
+                        not {
+                            anyOf {
+                                branch 'main'
+                                branch 'develop'
+                                changeRequest()
+                            }
+                        }
+                    }
+                    agent {
+                        label 'linux'
+                    }
+                    stages {
+                        stage('Checkout') {
+                            steps {
+                                checkout scm
+                            }
+                        }
+                        stage('Quick Build') {
+                            steps {
+                                sh 'mvn clean compile'
+                            }
+                        }
+                        stage('Unit Tests Only') {
+                            steps {
+                                sh 'mvn test'
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                echo "Pipeline completed: ${currentBuild.result ?: 'SUCCESS'}"
+            }
+        }
+        success {
+            slackSend(
+                color: 'good',
+                message: ":white_check_mark: PR/MR build #${BUILD_NUMBER} succeeded"
+            )
+        }
+        failure {
+            slackSend(
+                color: 'danger',
+                message: ":x: PR/MR build #${BUILD_NUMBER} failed"
+            )
+        }
+    }
+}

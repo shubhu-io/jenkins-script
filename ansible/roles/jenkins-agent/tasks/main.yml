@@ -1,0 +1,93 @@
+---
+# Jenkins Agent Provisioning Role
+
+- name: Gather OS facts
+  ansible.builtin.setup:
+    gather_subset:
+      - "!all"
+      - "!min"
+      - distribution
+
+- name: Install Java (RedHat)
+  ansible.builtin.package:
+    name:
+      - java-17-openjdk
+      - java-17-openjdk-devel
+    state: present
+  when: ansible_os_family == "RedHat"
+
+- name: Install Java (Debian)
+  ansible.builtin.apt:
+    name:
+      - openjdk-17-jdk
+    state: present
+    update_cache: yes
+  when: ansible_os_family == "Debian"
+
+- name: Install Docker (RedHat)
+  ansible.builtin.package:
+    name:
+      - docker
+      - docker-compose-plugin
+    state: present
+  when: ansible_os_family == "RedHat"
+
+- name: Install Docker (Debian)
+  ansible.builtin.apt:
+    name:
+      - docker.io
+      - docker-compose-plugin
+    state: present
+    update_cache: yes
+  when: ansible_os_family == "Debian"
+
+- name: Ensure Docker is running
+  ansible.builtin.service:
+    name: docker
+    state: started
+    enabled: yes
+
+- name: Create jenkins user
+  ansible.builtin.user:
+    name: jenkins
+    system: yes
+    shell: /bin/bash
+    home: /home/jenkins
+    create_home: yes
+
+- name: Add jenkins user to docker group
+  ansible.builtin.user:
+    name: jenkins
+    groups: docker
+    append: yes
+
+- name: Create agent workspace directory
+  ansible.builtin.file:
+    path: /home/jenkins/agent
+    state: directory
+    owner: jenkins
+    group: jenkins
+    mode: '0755'
+
+- name: Download Jenkins agent JAR
+  ansible.builtin.get_url:
+    url: "{{ jenkins_url }}/jnlpJars/agent.jar"
+    dest: /home/jenkins/agent/agent.jar
+    owner: jenkins
+    group: jenkins
+    mode: '0644'
+  when: jenkins_url is defined
+
+- name: Create agent startup script
+  ansible.builtin.template:
+    src: jenkins-agent.service.j2
+    dest: /etc/systemd/system/jenkins-agent.service
+    mode: '0644'
+  notify: restart jenkins-agent
+
+- name: Enable and start Jenkins agent service
+  ansible.builtin.service:
+    name: jenkins-agent
+    state: started
+    enabled: yes
+  when: jenkins_url is defined and jenkins_secret is defined

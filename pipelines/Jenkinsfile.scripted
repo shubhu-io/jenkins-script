@@ -1,0 +1,118 @@
+def appName = 'my-application'
+def dockerRegistry = 'registry.example.com'
+def dockerImage = "${dockerRegistry}/${appName}"
+def gitCommitShort
+def gitBranchName
+
+node('master') {
+    try {
+        stage('Checkout') {
+            checkout scm
+            gitCommitShort = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+            gitBranchName = sh(script: 'git rev-parse --abbrev-ref HEAD', returnStdout: true).trim()
+            echo "Building ${appName} @ ${gitCommitShort} on ${gitBranchName}"
+        }
+
+        stage('Build') {
+            sh 'mvn clean package -DskipTests'
+        }
+
+        stage('Unit Tests') {
+            try {
+                sh 'mvn test'
+            } finally {
+                junit '**/target/surefire-reports/*.xml'
+                jacoco(execPattern: '**/target/jacoco.exec')
+            }
+        }
+
+        stage('Code Analysis') {
+            if (gitBranchName in ['main', 'develop']) {
+                withSonarQubeEnv('SonarQube') {
+                    sh "mvn sonar:sonar -Dsonar.projectKey=${appName}"
+                }
+            } else {
+                echo "Skipping code analysis for branch: ${gitBranchName}"
+            }
+        }
+
+        stage('Quality Gate') {
+            if (gitBranchName in ['main', 'develop']) {
+                timeout(time: 5, unit: 'MINUTES') {
+                    def qg = waitForQualityGate()
+                    if (qg.status != 'OK') {
+                        error "Quality gate failed: ${qg.status}"
+                    }
+                }
+            }
+        }
+
+        stage('Build Docker Image') {
+            def imageTag = "${dockerImage}:${gitCommitShort}"
+            docker.build(imageTag)
+        }
+
+        stage('Push Docker Image') {
+            if (gitBranchName in ['main'] || gitBranchName.startsWith('release/')) {
+                docker.withRegistry("https://${dockerRegistry}", 'docker-registry-creds') {
+                    def imageTag = "${dockerImage}:${gitCommitShort}"
+                    docker.image(imageTag).push()
+                    docker.image(imageTag).push('latest')
+                }
+            }
+        }
+
+        stage('Deploy') {
+            if (gitBranchName == 'develop') {
+                sh """
+                    kubectl set image deployment/${appName} \
+                        ${appName}=${dockerImage}:${gitCommitShort} \
+                        --namespace=staging
+                    kubectl rollout status deployment/${appName} --namespace=staging
+                """
+            } else if (gitBranchName == 'main') {
+                // Production deployment with approval
+                timeout(time: 10, unit: 'MINUTES') {
+                    input message: "Deploy ${appName} #${BUILD_NUMBER} to production?",
+                           ok: 'Deploy',
+                           submitter: 'admin,release-managers'
+                }
+                sh """
+                    kubectl set image deployment/${appName} \
+                        ${appName}=${dockerImage}:${gitCommitShort} \
+                        --namespace=production
+                    kubectl rollout status deployment/${appName} --namespace=production --timeout=600s
+                """
+            }
+        }
+
+        currentBuild.result = 'SUCCESS'
+
+    } catch (e) {
+        currentBuild.result = 'FAILURE'
+        throw e
+    } finally {
+        // Post-build actions
+        switch (currentBuild.result) {
+            case 'SUCCESS':
+                slackSend(
+                    color: 'good',
+                    message: ":white_check_mark: *${appName}* #${BUILD_NUMBER} succeeded (${gitBranchName}@${gitCommitShort})"
+                )
+                break
+            case 'FAILURE':
+                slackSend(
+                    color: 'danger',
+                    message: ":x: *${appName}* #${BUILD_NUMBER} failed (${gitBranchName}@${gitCommitShort})"
+                )
+                break
+            default:
+                slackSend(
+                    color: 'warning',
+                    message: ":warning: *${appName}* #${BUILD_RESULT} (${gitBranchName}@${gitCommitShort})"
+                )
+        }
+
+        cleanWs()
+    }
+}

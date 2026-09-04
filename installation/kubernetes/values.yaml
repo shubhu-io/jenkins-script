@@ -1,0 +1,85 @@
+controller:
+  image: jenkins/jenkins
+  tag: "lts-jdk17"
+  resources:
+    requests:
+      cpu: "1"
+      memory: "1Gi"
+    limits:
+      cpu: "2"
+      memory: "2Gi"
+  javaOpts: "-Djava.awt.headless=true -Xmx1536m -Xms512m -XX:MaxMetaspaceSize=512m"
+  serviceType: LoadBalancer
+  adminPassword: "admin123"
+  adminEmail: "admin@example.com"
+  installPlugins:
+    - kubernetes:4203.v1dd44f5b_0cf0
+    - workflow-aggregator:596.v8c21c963d92d
+    - git:5.2.2
+    - configuration-as-code:1775.v810dc950b_514
+    - pipeline-stage-view:2.33
+    - docker-workflow:572.v950f58993843
+    - blueocean:1.27.9
+    - credentials-binding:631.v861c06d062bf
+    - ssh-slaves:2.973.v0fa_8c00149c6
+    - matrix-auth:3.2.2
+    - role-strategy:670.v27200f4201c6
+    - prometheus:2.3.2
+  JCasC:
+    defaultConfig: true
+    configScripts:
+      pipeline-config: |
+        jenkins:
+          systemMessage: "Jenkins on Kubernetes"
+        unclassified:
+          location:
+            url: "http://jenkins.example.com/"
+            adminAddress: "admin@example.com"
+
+agent:
+  enabled: true
+  image:
+    repository: jenkins/inbound-agent
+    tag: "latest"
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "512Mi"
+    limits:
+      cpu: "1"
+      memory: "1Gi"
+  podTemplates:
+    docker:
+      name: "docker-agent"
+      label: "docker-agent"
+      containers:
+        - name: docker
+          image: docker:24.0-dind
+          command: "cat"
+          ttyEnabled: true
+          privileged: true
+          resourceRequestCpu: "500m"
+          resourceRequestMemory: "512Mi"
+      nodeUsageMode: "NORMAL"
+    k8s:
+      name: "k8s-agent"
+      label: "k8s-agent"
+      containers:
+        - name: kubectl
+          image: bitnami/kubectl:1.29
+          command: "cat"
+          ttyEnabled: true
+          resourceRequestCpu: "250m"
+          resourceRequestMemory: "256Mi"
+
+persistence:
+  enabled: true
+  size: 20Gi
+  storageClass: ""
+
+serviceAccount:
+  create: true
+  name: jenkins
+
+rbac:
+  create: true

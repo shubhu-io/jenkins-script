@@ -1,0 +1,115 @@
+pipeline {
+    agent any
+
+    environment {
+        AWS_REGION = "${AWS_REGION ?: 'us-east-1'}"
+        ECR_REPO_URI = "${ECR_REPO_URI}"
+        DOCKER_IMAGE = "${ECR_REPO_URI}"
+        DOCKER_TAG = "${env.GIT_COMMIT_SHORT ?: 'latest'}"
+    }
+
+    options {
+        timeout(time: 15, unit: 'MINUTES')
+        timestamps()
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                script {
+                    env.GIT_COMMIT_SHORT = sh(
+                        script: 'git rev-parse --short HEAD',
+                        returnStdout: true
+                    ).trim()
+                    env.DOCKER_TAG = env.GIT_COMMIT_SHORT
+                }
+            }
+        }
+
+        stage('Login to ECR') {
+            steps {
+                withCredentials([aws(credentialsId: 'aws-credentials', variable: 'AWS')]) {
+                    script {
+                        env.ECR_LOGIN = sh(
+                            script: "aws ecr get-login-password --region ${AWS_REGION} | docker login --username AWS --password-stdin ${ECR_REPO_URI}",
+                            returnStdout: true
+                        )
+                    }
+                }
+            }
+        }
+
+        stage('Ensure ECR Repository') {
+            steps {
+                withCredentials([aws(credentialsId: 'aws-credentials', variable: 'AWS')]) {
+                    sh """
+                        aws ecr describe-repositories --repository-names ${ECR_REPO_URI} --region ${AWS_REGION} || \
+                        aws ecr create-repository --repository-name ${ECR_REPO_URI} --region ${AWS_REGION}
+                    """
+                }
+            }
+        }
+
+        stage('Build Docker Image') {
+            steps {
+                script {
+                    docker.build("${DOCKER_IMAGE}:${DOCKER_TAG}")
+                }
+            }
+        }
+
+        stage('Security Scan') {
+            steps {
+                script {
+                    sh "trivy image --severity HIGH,CRITICAL --exit-code 1 ${DOCKER_IMAGE}:${DOCKER_TAG} || echo 'Security scan completed with findings'"
+                }
+            }
+        }
+
+        stage('Push to ECR') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'develop'
+                    branch 'release/*'
+                }
+            }
+            steps {
+                script {
+                    docker.image("${DOCKER_IMAGE}:${DOCKER_TAG}").push()
+                    docker.image("${DOCKER_IMAGE}:${DOCKER_TAG}").push('latest')
+                }
+                echo "Pushed: ${DOCKER_IMAGE}:${DOCKER_TAG}"
+            }
+        }
+
+        stage('Pull and Verify') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'develop'
+                }
+            }
+            steps {
+                sh """
+                    docker pull ${DOCKER_IMAGE}:${DOCKER_TAG}
+                    docker inspect ${DOCKER_IMAGE}:${DOCKER_TAG} | head -20
+                """
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "ECR push successful: ${DOCKER_IMAGE}:${DOCKER_TAG}"
+        }
+        failure {
+            echo "ECR push failed"
+        }
+        always {
+            sh 'docker rmi ${DOCKER_IMAGE}:${DOCKER_TAG} 2>/dev/null || true'
+            cleanWs()
+        }
+    }
+}

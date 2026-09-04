@@ -1,0 +1,130 @@
+pipeline {
+    agent any
+
+    triggers {
+        githubPush()
+    }
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        disableConcurrentBuilds()
+        timestamps()
+    }
+
+    stages {
+        stage('Identify Event') {
+            steps {
+                script {
+                    env.EVENT_TYPE = 'unknown'
+                    if (env.CHANGE_ID) {
+                        env.EVENT_TYPE = 'pull_request'
+                        env.PR_NUMBER = env.CHANGE_ID
+                        env.PR_TITLE = env.CHANGE_TITLE
+                        env.PR_AUTHOR = env.CHANGE_AUTHOR
+                    } else if (env.BRANCH_NAME ==~ /^release\/.*/) {
+                        env.EVENT_TYPE = 'release'
+                    } else {
+                        env.EVENT_TYPE = 'push'
+                    }
+                    echo "Event: ${env.EVENT_TYPE} on ${env.BRANCH_NAME}"
+                }
+            }
+        }
+
+        stage('Checkout') {
+            steps {
+                checkout scm
+                script {
+                    env.GIT_COMMIT_SHORT = sh(
+                        script: 'git rev-parse --short HEAD',
+                        returnStdout: true
+                    ).trim()
+                }
+            }
+        }
+
+        stage('Build') {
+            steps {
+                sh 'mvn clean package -DskipTests'
+            }
+        }
+
+        stage('Test') {
+            steps {
+                sh 'mvn test'
+            }
+            post {
+                always {
+                    junit '**/target/surefire-reports/*.xml'
+                }
+            }
+        }
+
+        stage('PR Comment - Build Status') {
+            when {
+                expression { env.EVENT_TYPE == 'pull_request' }
+            }
+            steps {
+                script {
+                    def prComment = """
+                        :white_check_mark: **Build #${BUILD_NUMBER} passed**
+
+                        | Field | Value |
+                        |-------|-------|
+                        | Commit | `${env.GIT_COMMIT_SHORT}` |
+                        | Branch | `${env.BRANCH_NAME}` |
+                        | Author | @${env.PR_AUTHOR} |
+                    """.stripIndent()
+
+                    // Add comment using GitHub API
+                    withCredentials([string(credentialsId: 'github-token', variable: 'TOKEN')]) {
+                        sh """
+                            curl -s -X POST \
+                                -H "Authorization: token ${TOKEN}" \
+                                -H "Accept: application/vnd.github.v3+json" \
+                                "https://api.github.com/repos/${env.CHANGE_TARGET}/issues/${env.PR_NUMBER}/comments" \
+                                -d '{"body": "${prComment}"}'
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Deploy') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'develop'
+                }
+            }
+            steps {
+                sh './deploy.sh ${BRANCH_NAME}'
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "Build succeeded for ${env.EVENT_TYPE} on ${env.BRANCH_NAME}"
+        }
+        failure {
+            echo "Build failed for ${env.EVENT_TYPE} on ${env.BRANCH_NAME}"
+            script {
+                if (env.EVENT_TYPE == 'pull_request') {
+                    withCredentials([string(credentialsId: 'github-token', variable: 'TOKEN')]) {
+                        sh """
+                            curl -s -X POST \
+                                -H "Authorization: token ${TOKEN}" \
+                                -H "Accept: application/vnd.github.v3+json" \
+                                "https://api.github.com/repos/${CHANGE_TARGET}/issues/${PR_NUMBER}/comments" \
+                                -d '{"body": ":x: **Build #${BUILD_NUMBER} failed**\n\nPlease check the [build log](${BUILD_URL}) for details."}'
+                        """
+                    }
+                }
+            }
+        }
+        always {
+            cleanWs()
+        }
+    }
+}

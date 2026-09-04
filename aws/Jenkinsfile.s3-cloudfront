@@ -1,0 +1,143 @@
+pipeline {
+    agent any
+
+    environment {
+        AWS_REGION = "${AWS_REGION ?: 'us-east-1'}"
+        S3_BUCKET = "${S3_BUCKET}"
+        CLOUDFRONT_ID = "${CLOUDFRONT_ID}"
+        SOURCE_DIR = "${SOURCE_DIR ?: 'dist'}"
+    }
+
+    options {
+        timeout(time: 15, unit: 'MINUTES')
+        timestamps()
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Build') {
+            steps {
+                sh """
+                    echo "Building static assets..."
+                    npm ci
+                    npm run build
+                """
+            }
+        }
+
+        stage('Test') {
+            steps {
+                sh 'npm test'
+            }
+        }
+
+        stage('Sync to S3') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'staging'
+                }
+            }
+            steps {
+                withCredentials([aws(credentialsId: 'aws-credentials', variable: 'AWS')]) {
+                    sh """
+                        echo "Syncing ${SOURCE_DIR} to s3://${S3_BUCKET}/..."
+
+                        # Sync files
+                        aws s3 sync ${SOURCE_DIR}/ s3://${S3_BUCKET}/ \
+                            --delete \
+                            --cache-control "max-age=3600" \
+                            --region ${AWS_REGION}
+
+                        # Set proper cache headers for different file types
+                        # HTML files - no cache
+                        aws s3 cp s3://${S3_BUCKET}/ s3://${S3_BUCKET}/ \
+                            --recursive \
+                            --exclude "*" \
+                            --include "*.html" \
+                            --cache-control "no-cache, no-store, must-revalidate" \
+                            --metadata-directive REPLACE \
+                            --region ${AWS_REGION}
+
+                        # Static assets with long cache
+                        aws s3 cp s3://${S3_BUCKET}/ s3://${S3_BUCKET}/ \
+                            --recursive \
+                            --exclude "*" \
+                            --include "*.js" --include "*.css" --include "*.woff2" --include "*.png" --include "*.jpg" \
+                            --cache-control "max-age=31536000, immutable" \
+                            --metadata-directive REPLACE \
+                            --region ${AWS_REGION}
+
+                        echo "S3 sync complete!"
+                    """
+                }
+            }
+        }
+
+        stage('Invalidate CloudFront') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'staging'
+                }
+            }
+            steps {
+                withCredentials([aws(credentialsId: 'aws-credentials', variable: 'AWS')]) {
+                    script {
+                        def invalidationId = sh(
+                            script: """
+                                aws cloudfront create-invalidation \
+                                    --distribution-id ${CLOUDFRONT_ID} \
+                                    --paths "/*" \
+                                    --region ${AWS_REGION} \
+                                    --query 'Invalidation.Id' \
+                                    --output text
+                            """,
+                            returnStdout: true
+                        ).trim()
+
+                        echo "CloudFront invalidation created: ${invalidationId}"
+
+                        // Wait for invalidation to complete
+                        sh """
+                            aws cloudfront wait invalidation-completed \
+                                --distribution-id ${CLOUDFRONT_ID} \
+                                --id ${invalidationId} \
+                                --region ${AWS_REGION}
+                        """
+                        echo "CloudFront invalidation complete!"
+                    }
+                }
+            }
+        }
+
+        stage('Verify Deployment') {
+            when {
+                branch 'main'
+            }
+            steps {
+                sh """
+                    echo "Testing deployed site..."
+                    curl -sI https://${S3_BUCKET}.s3.amazonaws.com/index.html | head -5
+                """
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "S3/CloudFront deployment successful!"
+        }
+        failure {
+            echo "S3/CloudFront deployment failed"
+        }
+        always {
+            cleanWs()
+        }
+    }
+}

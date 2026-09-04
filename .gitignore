@@ -1,0 +1,24 @@
+# Jenkins Credentials - excluded from repo
+credentials/
+# Security configs - excluded from repo
+security/
+# Terraform state
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfplan.#
+
+# Logs
+*.log
+*.log.*
+
+# OS/Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+*.tmp
+*.temp

@@ -1,0 +1,166 @@
+pipeline {
+    agent any
+
+    environment {
+        AWS_REGION = "${AWS_REGION ?: 'us-east-1'}"
+        RDS_ENDPOINT = "${RDS_ENDPOINT}"
+        RDS_DB_NAME = "${RDS_DB_NAME}"
+        MIGRATION_TOOL = "${MIGRATION_TOOL ?: 'flyway'}"
+    }
+
+    options {
+        timeout(time: 30, unit: 'MINUTES')
+        timestamps()
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Install Migration Tool') {
+            steps {
+                script {
+                    switch (MIGRATION_TOOL) {
+                        case 'flyway':
+                            sh '''
+                                curl -fsSL https://download.red-gate.com/maven/release/com/redgate/flyway/flyway-commandline/10.10.0/flyway-commandline-10.10.0-linux-x64.tar.gz | \
+                                tar xz
+                                sudo ln -sf $(pwd)/flyway-10.10.0/flyway /usr/local/bin/flyway
+                            '''
+                            break
+                        case 'liquibase':
+                            sh '''
+                                curl -fsSL https://github.com/liquibase/liquibase/releases/download/v4.26.0/liquibase-4.26.0.tar.gz | \
+                                tar xz
+                                sudo ln -sf $(pwd)/liquibase-4.26.0/liquibase /usr/local/bin/liquibase
+                            '''
+                            break
+                        default:
+                            error "Unknown migration tool: ${MIGRATION_TOOL}"
+                    }
+                }
+            }
+        }
+
+        stage('Backup Database') {
+            when {
+                branch 'main'
+            }
+            steps {
+                withCredentials([aws(credentialsId: 'aws-credentials', variable: 'AWS')]) {
+                    sh """
+                        echo "Creating RDS snapshot before migration..."
+                        SNAPSHOT_ID="pre-deploy-\$(date +%Y%m%d-%H%M%S)"
+                        aws rds create-db-snapshot \
+                            --db-instance-identifier ${RDS_ENDPOINT%%.*} \
+                            --db-snapshot-identifier \$SNAPSHOT_ID \
+                            --region ${AWS_REGION}
+
+                        echo "Waiting for snapshot..."
+                        aws rds wait db-snapshot-available \
+                            --db-snapshot-identifier \$SNAPSHOT_ID \
+                            --region ${AWS_REGION}
+                        echo "Snapshot complete: \$SNAPSHOT_ID"
+                    """
+                }
+            }
+        }
+
+        stage('Run Migrations') {
+            steps {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'rds-credentials',
+                        usernameVariable: 'DB_USER',
+                        passwordVariable: 'DB_PASS'
+                    )
+                ]) {
+                    script {
+                        switch (MIGRATION_TOOL) {
+                            case 'flyway':
+                                sh """
+                                    flyway -url="jdbc:postgresql://${RDS_ENDPOINT}:5432/${RDS_DB_NAME}" \
+                                        -user="${DB_USER}" \
+                                        -password="${DB_PASS}" \
+                                        -locations=filesystem:migrations/ \
+                                        migrate
+                                """
+                                break
+                            case 'liquibase':
+                                sh """
+                                    liquibase --url="jdbc:postgresql://${RDS_ENDPOINT}:5432/${RDS_DB_NAME}" \
+                                        --username="${DB_USER}" \
+                                        --password="${DB_PASS}" \
+                                        --changelog-file=changelog/master.xml \
+                                        update
+                                """
+                                break
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Verify Migrations') {
+            steps {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'rds-credentials',
+                        usernameVariable: 'DB_USER',
+                        passwordVariable: 'DB_PASS'
+                    )
+                ]) {
+                    script {
+                        switch (MIGRATION_TOOL) {
+                            case 'flyway':
+                                sh """
+                                    flyway -url="jdbc:postgresql://${RDS_ENDPOINT}:5432/${RDS_DB_NAME}" \
+                                        -user="${DB_USER}" \
+                                        -password="${DB_PASS}" \
+                                        info
+                                """
+                                break
+                            case 'liquibase':
+                                sh """
+                                    liquibase --url="jdbc:postgresql://${RDS_ENDPOINT}:5432/${RDS_DB_NAME}" \
+                                        --username="${DB_USER}" \
+                                        --password="${DB_PASS}" \
+                                        --changelog-file=changelog/master.xml \
+                                        status
+                                """
+                                break
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Deploy Application') {
+            when {
+                branch 'main'
+            }
+            input {
+                message 'Migrations successful. Deploy application?'
+                ok 'Deploy'
+            }
+            steps {
+                echo "Application deployment triggered after successful migration"
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "Database migration successful!"
+        }
+        failure {
+            echo "Database migration FAILED - manual intervention may be required"
+        }
+        always {
+            cleanWs()
+        }
+    }
+}

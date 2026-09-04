@@ -1,0 +1,41 @@
+# Core / UI
+blueocean:1.27.9
+configuration-as-code:1775.v810dc950b_514
+job-dsl:1.87
+pipeline-stage-view:2.33
+
+# Pipeline & SCM
+workflow-aggregator:596.v8c21c963d92d
+git:5.2.2
+github-branch-source:1797.v83c40cb_44170
+github:1.39.0
+pipeline-github-lib:1.0
+
+# Build Tools
+maven-plugin:3.25
+nodejs:1.6.1
+docker-workflow:572.v950f58993843
+
+# Testing & Quality
+junit:1259.v169fb_5f5559a_
+jacoco:3.4.1
+sonar:2.17.2
+warnings-ng:10.6.0
+dependency-check-jenkins-plugin:5.5.0
+
+# Security & Auth
+credentials:1319.v759050c68654
+credentials-binding:631.v861c06d062bf
+ssh-slaves:2.973.v0fa_8c00149c6
+matrix-auth:3.2.2
+role-strategy:670.v27200f4201c6
+ldap:701.v281de32281c6
+
+# Notifications
+slack:2.41
+email-ext:2.105
+
+# Operations
+prometheus:2.3.2
+timestamper:1.27
+ws-cleanup:0.45

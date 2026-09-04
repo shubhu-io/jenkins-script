@@ -1,0 +1,203 @@
+pipeline {
+    agent any
+
+    options {
+        timeout(time: 30, unit: 'MINUTES')
+        timestamps()
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+    }
+
+    environment {
+        APP_NAME = 'my-application'
+        DOCKER_REGISTRY = 'registry.example.com'
+        DOCKER_IMAGE = "${DOCKER_REGISTRY}/${APP_NAME}"
+        SONAR_HOST = 'https://sonar.example.com'
+    }
+
+    tools {
+        jdk 'JDK-17'
+        maven 'Maven-3.9'
+        nodejs 'NodeJS-20'
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                script {
+                    env.GIT_COMMIT_SHORT = sh(
+                        script: 'git rev-parse --short HEAD',
+                        returnStdout: true
+                    ).trim()
+                    env.GIT_BRANCH_NAME = sh(
+                        script: 'git rev-parse --abbrev-ref HEAD',
+                        returnStdout: true
+                    ).trim()
+                }
+                echo "Building ${APP_NAME} @ ${env.GIT_COMMIT_SHORT} on ${env.GIT_BRANCH_NAME}"
+            }
+        }
+
+        stage('Install Dependencies') {
+            steps {
+                sh 'mvn dependency:resolve'
+            }
+        }
+
+        stage('Build') {
+            steps {
+                sh 'mvn clean package -DskipTests'
+            }
+        }
+
+        stage('Unit Tests') {
+            steps {
+                sh 'mvn test'
+            }
+            post {
+                always {
+                    junit '**/target/surefire-reports/*.xml'
+                    jacoco(execPattern: '**/target/jacoco.exec')
+                }
+            }
+        }
+
+        stage('Code Analysis') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'develop'
+                }
+            }
+            steps {
+                withSonarQubeEnv('SonarQube') {
+                    sh '''
+                        mvn sonar:sonar \
+                            -Dsonar.projectKey=${APP_NAME} \
+                            -Dsonar.host.url=${SONAR_HOST}
+                    '''
+                }
+            }
+        }
+
+        stage('Quality Gate') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'develop'
+                }
+            }
+            steps {
+                timeout(time: 5, unit: 'MINUTES') {
+                    waitForQualityGate abortPipeline: true
+                }
+            }
+        }
+
+        stage('Build Docker Image') {
+            steps {
+                script {
+                    docker.build(
+                        "${DOCKER_IMAGE}:${env.GIT_COMMIT_SHORT}",
+                        '--build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" --build-arg GIT_COMMIT="${GIT_COMMIT_SHORT}" .'
+                    )
+                }
+            }
+        }
+
+        stage('Push Docker Image') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'release/*'
+                }
+            }
+            steps {
+                script {
+                    docker.withRegistry("https://${DOCKER_REGISTRY}", 'docker-registry-creds') {
+                        docker.image("${DOCKER_IMAGE}:${env.GIT_COMMIT_SHORT}").push()
+                        docker.image("${DOCKER_IMAGE}:${env.GIT_COMMIT_SHORT}").push('latest')
+                    }
+                }
+            }
+        }
+
+        stage('Deploy to Staging') {
+            when {
+                branch 'develop'
+            }
+            steps {
+                sh '''
+                    kubectl set image deployment/${APP_NAME} \
+                        ${APP_NAME}=${DOCKER_IMAGE}:${GIT_COMMIT_SHORT} \
+                        --namespace=staging
+                    kubectl rollout status deployment/${APP_NAME} --namespace=staging --timeout=300s
+                '''
+            }
+        }
+
+        stage('Deploy to Production') {
+            when {
+                branch 'main'
+            }
+            input {
+                message 'Deploy to production?'
+                ok 'Yes, deploy it!'
+                submitter 'admin,release-managers'
+            }
+            steps {
+                sh '''
+                    kubectl set image deployment/${APP_NAME} \
+                        ${APP_NAME}=${DOCKER_IMAGE}:${GIT_COMMIT_SHORT} \
+                        --namespace=production
+                    kubectl rollout status deployment/${APP_NAME} --namespace=production --timeout=600s
+                '''
+            }
+        }
+
+        stage('Integration Tests') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'develop'
+                }
+            }
+            steps {
+                sh 'mvn verify -Pintegration-tests'
+            }
+            post {
+                always {
+                    junit '**/target/failsafe-reports/*.xml'
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo 'Build succeeded!'
+            slackSend(
+                color: 'good',
+                message: ":white_check_mark: *${APP_NAME}* build #${BUILD_NUMBER} succeeded\nBranch: ${env.GIT_BRANCH_NAME}\nCommit: ${env.GIT_COMMIT_SHORT}\nURL: ${BUILD_URL}"
+            )
+        }
+        failure {
+            echo 'Build failed!'
+            slackSend(
+                color: 'danger',
+                message: ":x: *${APP_NAME}* build #${BUILD_NUMBER} failed\nBranch: ${env.GIT_BRANCH_NAME}\nCommit: ${env.GIT_COMMIT_SHORT}\nURL: ${BUILD_URL}"
+            )
+        }
+        unstable {
+            echo 'Build is unstable.'
+            slackSend(
+                color: 'warning',
+                message: ":warning: *${APP_NAME}* build #${BUILD_NUMBER} is unstable\nBranch: ${env.GIT_BRANCH_NAME}\nURL: ${BUILD_URL}"
+            )
+        }
+        always {
+            cleanWs()
+        }
+    }
+}
